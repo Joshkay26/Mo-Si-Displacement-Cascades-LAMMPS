@@ -1,0 +1,279 @@
+# ============================================================
+# LAMMPS input: single 50 eV H impact on a reference Si slab
+#
+# J. Gbinu, Y. Sizyuk, A. Devaraj, S.S. Harilal, G. Miloshevsky,
+#  "Atomic displacement cascades in Mo/Si multilayers: LAMMPS Molecular Dynamics simulation"Dynamics simulation"
+#
+# - 50 eV H -> Si single impact 
+# - Periodic in x,y; free surface in +z with vacuum; reflective at bottom
+# - Equilibrate at 300 K for 50 ps
+# - Launch 50 eV H toward -z
+# - Dump H trajectory and H position vs time
+# - Dump outputs suitable for OVITO (trajectory + defect proxies)
+#
+#
+# Types:
+#   1 = Si
+#   2 = H
+#
+# Potential:
+#   hybrid/overlay tersoff + zbl
+# ============================================================
+
+units           metal
+dimension       3
+atom_style      atomic
+boundary        p p f
+
+# ----------------------------
+# Parameters
+# ----------------------------
+variable        aSi        equal 5.431
+
+# ~120 A x ~120 A lateral size, ~20 nm slab thickness
+variable        nx         equal 30
+variable        ny         equal 30
+variable        nz         equal 25
+
+
+variable        xhi        equal ${nx}*${aSi}
+variable        yhi        equal ${ny}*${aSi}
+variable        slab_thick equal ${nz}*${aSi}
+
+# Vacuum above surface
+variable        vac        equal 3.0
+variable        zhi        equal ${slab_thick}+${vac}
+
+# Number of Si atoms (diamond cubic conventional cell = 8 atoms/cell)
+variable        nSi        equal 8*${nx}*${ny}*${nz}
+
+# Thermostat / fixed layers
+variable        fixed      equal 10.0
+variable        bath       equal 5.0
+variable        z_bath_hi  equal ${fixed}+${bath}
+
+# Temperature and seed
+variable        T0         equal 300.0
+variable        seed       equal 12345
+
+# Time steps (ps)
+variable        dt_eq      equal 0.001
+variable        dt_cas     equal 0.0001
+variable        dt_post    equal 0.0002
+
+# Run lengths (ps)
+variable        eq_ps      equal 50.0
+variable        cas_ps     equal 10.0
+variable        post_ps    equal 10.0
+
+# Steps
+variable        eq_steps   equal floor(${eq_ps}/${dt_eq})
+variable        cas_steps  equal floor(${cas_ps}/${dt_cas})
+variable        post_steps equal floor(${post_ps}/${dt_post})
+
+# Projectile energy
+variable        EeV        equal 50.0
+
+# H start position: centered laterally, 3 A above Si free surface
+variable        xstart     equal 0.5*${xhi}
+variable        ystart     equal 0.5*${yhi}
+variable        zstart     equal ${slab_thick}+3.5
+
+# ----------------------------
+# Build box + Si slab
+# ----------------------------
+region          box block 0 ${xhi} 0 ${yhi} 0 ${zhi} units box
+create_box      2 box
+
+lattice         diamond ${aSi}
+region          slab block 0 ${xhi} 0 ${yhi} 0 ${slab_thick} units box
+create_atoms    1 region slab
+
+mass            1 28.0855
+mass            2 1.008
+
+neighbor        2.0 bin
+neigh_modify    delay 0 every 1 check yes
+
+# ----------------------------
+# Regions / groups
+# ----------------------------
+region          r_fixed block INF INF INF INF 0 ${fixed} units box
+region          r_bath  block INF INF INF INF ${fixed} ${z_bath_hi} units box
+
+group           g_Si      type 1
+group           g_fixed   region r_fixed
+group           g_shell   region r_bath
+group           g_core    subtract g_Si g_fixed g_shell
+
+# Prevent atoms escaping downward
+fix             wallzlo   all wall/reflect zlo EDGE
+
+# ----------------------------
+# Potentials
+# ----------------------------
+pair_style      hybrid/overlay tersoff zbl 1.5 2.5
+pair_coeff      * * tersoff Si.tersoff Si NULL
+pair_coeff      1 1 zbl 14 14
+pair_coeff      1 2 zbl 14 1
+pair_coeff      2 2 zbl 1 1
+
+# ----------------------------
+# Relaxation + equilibration
+# ----------------------------
+reset_timestep  0
+
+# Freeze bottom layer
+fix             freeze g_fixed setforce 0.0 0.0 0.0
+velocity        g_fixed set 0.0 0.0 0.0
+
+# Minimize
+velocity        g_core  create 0.0 ${seed} mom yes rot no dist gaussian
+velocity        g_shell create 0.0 ${seed} mom yes rot no dist gaussian
+
+min_style       cg
+min_modify      line quadratic
+minimize        1.0e-10 1.0e-10 10000 100000
+
+# Thermalize
+velocity        g_core  create ${T0} ${seed} mom yes rot no dist gaussian
+velocity        g_shell create ${T0} ${seed} mom yes rot no dist gaussian
+
+timestep        ${dt_eq}
+
+fix             int_core  g_core  nve
+fix             int_shell g_shell nve
+fix             bathfix   g_shell langevin ${T0} ${T0} 1.0 ${seed} zero yes tally yes
+
+compute         Tcore  g_core  temp
+compute         Tshell g_shell temp
+
+thermo          1000
+thermo_style    custom step time c_Tcore c_Tshell temp pe ke etotal press atoms
+thermo_modify   lost ignore
+
+# Log core/shell temperatures
+variable        tcore  equal c_Tcore
+variable        tshell equal c_Tshell
+fix             tlog all print 100 "$(step) $(time) ${tcore} ${tshell}" &
+                file temp_profile.txt screen no &
+                title "step time_ps Tcore_K Tshell_K"
+
+# Short global NVT
+group           g_mobile union g_core g_shell
+
+unfix           int_core
+unfix           int_shell
+unfix           bathfix
+
+variable        eq_short_ps    equal 10.0
+variable        eq_short_steps equal floor(${eq_short_ps}/${dt_eq})
+fix             EQ g_mobile nvt temp ${T0} ${T0} 0.1
+run             ${eq_short_steps}
+unfix           EQ
+
+# Production equilibration
+fix             int_core  g_core  nve
+fix             int_shell g_shell nve
+fix             bathfix   g_shell langevin ${T0} ${T0} 0.1 ${seed} zero yes tally yes
+
+variable        eq_remain equal ${eq_steps}-${eq_short_steps}
+run             ${eq_remain}
+
+# ----------------------------
+# Initiate impact
+# ----------------------------
+create_atoms    2 single ${xstart} ${ystart} ${zstart} units box
+group           g_H type 2
+
+# H insertion point
+variable        xH equal xcm(g_H,x)
+variable        yH equal xcm(g_H,y)
+variable        zH equal xcm(g_H,z)
+variable        xcenter equal 0.5*${xhi}
+variable        ycenter equal 0.5*${yhi}
+
+print           "H inserted at (x,y,z) = ${xH} ${yH} ${zH} Angstrom"
+print           "Box center (x,y)      = ${xcenter} ${ycenter} Angstrom"
+print           "Si atoms in slab      = ${nSi}"
+
+# Integrate H and Si core
+unfix           int_core
+fix             nve_core g_core nve
+fix             nve_H    g_H    nve
+
+# H initial velocity for 1000 eV
+# v(A/ps) = 138.935 * sqrt(E(eV)/m(amu))
+variable        vmag equal 138.935*sqrt(${EeV}/1.008)
+velocity        g_H set 0.0 0.0 -${vmag} units box
+
+# Dump H position vs time (wrapped to keep within simulation box)
+variable        hx equal xcm(g_H,x)%${xhi}
+variable        hy equal xcm(g_H,y)%${yhi}
+variable        hz equal xcm(g_H,z)
+fix             Hlog all print 1 "$(step) $(time) ${hx} ${hy} ${hz}" &
+                file H_position_vs_time.dat screen no &
+                title "step time_ps xH_A yH_A zH_A"
+
+# H-only trajectory dump
+dump            dH g_H custom 1 dump.Htraj id type x y z vx vy vz
+dump_modify     dH sort id
+
+# ----------------------------
+# Cascade run
+# ----------------------------
+reset_timestep  0
+timestep        ${dt_cas}
+
+compute         pe   all pe/atom
+compute         cn   all coord/atom cutoff 2.8
+compute         disp all displace/atom
+run             0
+compute         cna  all cna/atom 2.8
+
+dump            d_fast all custom 100 dump.fast id type x y z vx vy vz c_pe c_cn c_cna c_disp[1] c_disp[2] c_disp[3]
+dump_modify     d_fast sort id
+
+dump            d_slow all custom 200 dump.slow id type x y z vx vy vz c_pe c_cn c_cna c_disp[1] c_disp[2] c_disp[3]
+dump_modify     d_slow sort id
+
+fix             dtr all dt/reset 1 1.0e-6 1.0e-4 0.1 units box
+run             ${cas_steps}
+unfix           dtr
+
+# Stop cascade dumps
+undump          d_fast
+undump          d_slow
+undump          dH
+
+# Remove heavy computes after cascade
+uncompute       pe
+uncompute       cn
+uncompute       disp
+uncompute       cna
+
+# ----------------------------
+# Post-impact relaxation
+# ----------------------------
+timestep        ${dt_post}
+run             ${post_steps}
+
+# ----------------------------
+# Cleanup
+# ----------------------------
+unfix           Hlog
+unfix           nve_core
+unfix           nve_H
+unfix           int_shell
+unfix           bathfix
+unfix           tlog
+
+# ----------------------------
+# Final outputs
+# ----------------------------
+write_data      final_after_impact.data
+
+print "DONE: Si atoms = ${nSi} (nx=${nx}, ny=${ny}, nz=${nz})"
+# ============================================================
+# End
+# ============================================================

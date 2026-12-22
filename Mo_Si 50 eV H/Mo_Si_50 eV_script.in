@@ -1,0 +1,330 @@
+# ============================================================
+# LAMMPS input: single 50 eV H impact on a Mo/Si multilayer
+#
+# J. Gbinu, Y. Sizyuk, A. Devaraj, S.S. Harilal, G. Miloshevsky,
+#  "Atomic displacement cascades in Mo/Si multilayers: LAMMPS Molecular Dynamics simulation"Dynamics simulation"
+#
+# Insert H above the top Si surface at the lateral box centre,
+#  with 50 eV along -z (normal incidence)
+#  Cascade stage: up to 10 ps with an adaptive time step
+#  Post-impact relaxation: 10 ps 
+#
+# Types:
+#   1 = Si
+#   2 = H
+#   3 = Mo
+#
+#  POTENTIAL NOTE:
+#   This script uses Tersoff for Si-Si, EAM for Mo-Mo, weak Morse for Si-Mo adhesion,
+#   and ZBL for short-range Si-H, Mo-H, Si-Mo, H-H repulsion.
+# ============================================================
+
+units           metal
+dimension       3
+atom_style      atomic
+boundary        p p f
+
+# ----------------------------
+# Geometry parameters
+# ----------------------------
+variable        aSi        equal 5.431
+variable        aMo        equal 3.147
+
+# Target lateral dimension: 16 nm = 160 A
+variable        nx         equal 30
+variable        ny         equal 30
+variable        xhi        equal ${nx}*${aSi}
+variable        yhi        equal ${ny}*${aSi}
+
+# Layer thicknesses in Angstrom
+variable        t_Si_bot   equal 22.5
+variable        t_Mo       equal 17.0
+variable        t_Si_top   equal 22.5
+variable        gap        equal 0.0
+
+variable        z_Si_bot_hi equal ${t_Si_bot}
+variable        z_Mo_lo     equal ${z_Si_bot_hi}
+variable        z_Mo_hi     equal ${z_Mo_lo}+${t_Mo}
+variable        z_Si_top_lo equal ${z_Mo_hi}
+variable        slab_thick  equal ${z_Si_top_lo}+${t_Si_top}
+
+# Vacuum above surface
+variable        vac        equal 6.0
+variable        zhi        equal ${slab_thick}+${vac}
+
+# Thermostat / fixed layers
+variable        fixed      equal 4.0
+variable        bath       equal 8.0
+variable        z_bath_hi  equal ${fixed}+${bath}
+
+# Temperature and seed
+variable        T0         equal 300.0
+variable        seed       equal 12345
+
+# Time steps (ps)
+variable        dt_eq      equal 0.001
+variable        dt_cas     equal 0.0001
+variable        dt_post    equal 0.0002
+
+# Run lengths (ps)
+variable        eq_ps      equal 50.0
+variable        cas_ps     equal 10.0
+variable        post_ps    equal 10.0
+variable        ws_stride  equal 10
+
+# Steps
+variable        eq_steps   equal floor(${eq_ps}/${dt_eq})
+variable        cas_steps  equal floor(${cas_ps}/${dt_cas})
+variable        post_steps equal floor(${post_ps}/${dt_post})
+
+# Projectile energy
+variable        EeV        equal 50.0
+
+# H start position: centered laterally, 3 A above top Si surface
+variable        xstart     equal 0.5*${xhi}
+variable        ystart     equal 0.5*${yhi}
+variable        zstart     equal ${slab_thick}+0.5
+
+# ----------------------------
+# Build simulation box
+# ----------------------------
+region          box block 0 ${xhi} 0 ${yhi} 0 ${zhi} units box
+# processors      2 2 2
+create_box      3 box
+
+# Layer regions
+region          r_Si_bot block 0 ${xhi} 0 ${yhi} 0 ${z_Si_bot_hi} units box
+region          r_Mo     block 0 ${xhi} 0 ${yhi} ${z_Mo_lo} ${z_Mo_hi} units box
+region          r_Si_top block 0 ${xhi} 0 ${yhi} ${z_Si_top_lo} ${slab_thick} units box
+
+# Create bottom Si layer
+lattice         diamond ${aSi} orient x 1 0 0 orient y 0 1 0 orient z 0 0 1
+create_atoms    1 region r_Si_bot
+
+# Create Mo layer
+lattice         bcc ${aMo} orient x 1 0 0 orient y 0 1 0 orient z 0 0 1
+create_atoms    3 region r_Mo
+
+# Create top Si layer
+lattice         diamond ${aSi} orient x 1 0 0 orient y 0 1 0 orient z 0 0 1
+create_atoms    1 region r_Si_top
+
+# Masses
+mass            1 28.0855
+mass            2 1.008
+mass            3 95.95
+
+# Pair style
+# Type order: 1=Si, 2=H, 3=Mo
+pair_style hybrid/overlay tersoff eam/alloy morse 8.0 zbl 1.5 2.5
+
+# Si-Si Tersoff
+pair_coeff      * * tersoff Si.tersoff Si NULL NULL
+
+# Mo-Mo EAM
+pair_coeff      * * eam/alloy Mo.eam.alloy NULL NULL Mo
+
+# Si-Mo weak adhesion (Morse)
+pair_coeff      1 3 morse 0.30 1.50 2.70
+
+# ZBL collision repulsion
+pair_coeff      1 2 zbl 14 1
+pair_coeff      2 3 zbl 1 42
+pair_coeff      1 3 zbl 14 42
+pair_coeff      2 2 zbl 1 1
+pair_coeff      3 3 zbl 42 42
+
+# No overlap-based atom deletion at interfaces.
+
+neighbor        2.0 bin
+neigh_modify    delay 0 every 1 check yes
+comm_modify     vel yes
+
+# ----------------------------
+# Groups and regions
+# ----------------------------
+region          r_fixed     block INF INF INF INF 0 ${fixed} units box
+region          r_bath_bot  block INF INF INF INF ${fixed} ${z_bath_hi} units box
+
+group           g_Si      type 1
+group           g_Mo      type 3
+group           g_solid   union g_Si g_Mo
+group           g_fixed   region r_fixed
+group           g_shell   region r_bath_bot
+group           g_core    subtract g_solid g_fixed g_shell
+group           g_mobile  union g_core g_shell
+
+# ----------------------------
+# Relaxation + equilibration
+# ----------------------------
+reset_timestep  0
+
+fix             freeze g_fixed setforce 0.0 0.0 0.0
+velocity        g_fixed set 0.0 0.0 0.0
+
+velocity        g_core  create 0.0 ${seed} mom yes rot no dist gaussian
+velocity        g_shell create 0.0 ${seed} mom yes rot no dist gaussian
+
+min_style       cg
+min_modify      line quadratic
+minimize        1.0e-10 1.0e-10 10000 100000
+
+compute         Tcore  g_core  temp
+compute         Tshell g_shell temp
+
+thermo          1000
+thermo_style    custom step time c_Tcore c_Tshell temp pe ke etotal press atoms
+thermo_modify   lost ignore flush yes
+
+# Thermalize
+velocity        g_core  create ${T0} ${seed} mom yes rot no dist gaussian
+velocity        g_shell create ${T0} ${seed} mom yes rot no dist gaussian
+
+timestep        ${dt_eq}
+
+# Short stabilization
+group           g_mobile union g_core g_shell
+
+variable        eq_short_ps    equal 10.0
+variable        eq_short_steps equal floor(${eq_short_ps}/${dt_eq})
+
+fix             EQ g_mobile nvt temp ${T0} ${T0} 0.1
+run             ${eq_short_steps}
+unfix           EQ
+
+# Remaining equilibration under NVE + Langevin (bottom shell heat sink only)
+fix             int_core  g_core  nve
+fix             int_shell g_shell nve
+fix             bathfix   g_shell langevin ${T0} ${T0} 0.1 ${seed} zero yes tally yes
+variable        eq_remain equal 20000
+
+# Log core/shell temperatures
+variable        tcore  equal c_Tcore
+variable        tshell equal c_Tshell
+fix             tlog all print 100 "$(step) $(time) ${tcore} ${tshell}" &
+                file temp_profile.txt screen no &
+                title "step time_ps Tcore_K Tshell_K"
+
+run             ${eq_remain}
+
+run             0
+
+# Keep current NVE + Langevin fixes active into the impact stage.
+
+# Wigner-Seitz reference (pre-impact, solids only)
+dump            d_ws_ref g_solid custom 1 dump.ws_reference_SiMo id type xu yu zu ix iy iz
+dump_modify     d_ws_ref sort id
+run             0
+undump          d_ws_ref
+
+# ----------------------------
+# Initiate 50 eV H impact
+# ----------------------------
+
+# Save fully relaxed pre-impact state to check intrinsic interface/surface stability.
+write_data      relaxed_before_H.data
+# quit
+
+create_atoms    2 single ${xstart} ${ystart} ${zstart} units box
+group           g_H type 2
+
+# H insertion point
+variable        xH equal xcm(g_H,x)
+variable        yH equal xcm(g_H,y)
+variable        zH equal xcm(g_H,z)
+variable        xcenter equal 0.5*${xhi}
+variable        ycenter equal 0.5*${yhi}
+
+print           "H inserted at (x,y,z) = ${xH} ${yH} ${zH} Angstrom"
+print           "Box center (x,y)      = ${xcenter} ${ycenter} Angstrom"
+print           "Layer stack: bottom Si 0-${z_Si_bot_hi} A, Mo ${z_Mo_lo}-${z_Mo_hi} A, top Si ${z_Si_top_lo}-${slab_thick} A (gap = ${gap} A)"
+print           "Total solid thickness = ${slab_thick} Angstrom; total box z = ${zhi} Angstrom"
+
+# Integrate H and solid core
+fix             nve_H    g_H    nve
+
+# H initial velocity for 50 eV
+# v(A/ps) = 138.935 * sqrt(E(eV)/m(amu))
+variable        vmag equal 138.935*sqrt(${EeV}/1.008)
+velocity        g_H set 0.0 0.0 -${vmag} units box
+
+# Dump H position vs time for penetration-depth/path analysis
+variable        hx equal xcm(g_H,x)
+variable        hy equal xcm(g_H,y)
+variable        hz equal xcm(g_H,z)
+fix             Hlog all print 1 "$(step) $(time) ${hx} ${hy} ${hz}" &
+                file H_position_vs_time.dat screen no &
+                title "step time_ps xH_A yH_A zH_A"
+
+# H-only trajectory dump for tracking H in the Si/Mo slab
+dump            d_H g_H custom 1 dump.Htraj id type x y z vx vy vz
+dump_modify     d_H sort id
+
+# ----------------------------
+# Cascade run
+# ----------------------------
+reset_timestep  0
+timestep        ${dt_cas}
+
+compute         pe   all pe/atom
+compute         cn   all coord/atom cutoff 3.2
+compute         disp all displace/atom
+run             0
+compute         cna  all cna/atom 3.2
+
+dump            d_fast all custom 500 dump.fast id type x y z vx vy vz c_pe c_cn c_cna c_disp[1] c_disp[2] c_disp[3]
+dump_modify     d_fast sort id
+
+# Lower-frequency dump for vacancy/H-path post-processing
+dump            d_slow all custom 1000 dump.slow id type x y z vx vy vz c_pe c_cn c_cna c_disp[1] c_disp[2] c_disp[3]
+dump_modify     d_slow sort id
+
+# Solid-only trajectory for Wigner-Seitz vacancy/interstitial analysis
+dump            d_ws_traj g_solid custom 100 dump.ws_traj_SiMo id type xu yu zu ix iy iz
+dump_modify     d_ws_traj sort id
+
+fix             dtr all dt/reset 1 1.0e-6 1.0e-4 0.1 units box
+run             ${cas_steps}
+unfix           dtr
+
+# Stop cascade dumps
+undump          d_fast
+
+# ----------------------------
+# Post-impact relaxation
+# ----------------------------
+timestep        ${dt_post}
+run             ${post_steps}
+
+# Stop slow dump after post-impact relaxation so final relaxed state is included
+undump          d_slow
+
+# Remove heavy computes after dump.slow no longer references them
+uncompute       pe
+uncompute       cn
+uncompute       disp
+uncompute       cna
+
+# Stop remaining trajectory dumps
+undump          d_H
+undump          d_ws_traj
+
+# ----------------------------
+# Cleanup
+# ----------------------------
+unfix           Hlog
+unfix           nve_H
+unfix           int_core
+unfix           int_shell
+unfix           bathfix
+unfix           tlog
+
+# ----------------------------
+# Final outputs
+# ----------------------------
+write_data      final_after_impact.data
+
+print "DONE: 50 eV H impact on Si/Mo/Si multilayer."
+# ============================================================
+# End
+# ============================================================
